@@ -1,0 +1,110 @@
+version: "3.8"
+
+# StreamStop 一键部署编排文件
+# 开发环境：docker compose up -d
+# 生产环境：docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+
+services:
+  # ======================== PostgreSQL 16 ========================
+  postgres:
+    image: postgres:16-alpine
+    container_name: streamstop-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${STREAMSTOP_DB_USER:-streamstop}
+      POSTGRES_PASSWORD: ${STREAMSTOP_DB_PASSWORD:-streamstop_dev}
+      POSTGRES_DB: ${STREAMSTOP_DB_NAME:-streamstop}
+    ports:
+      - "${STREAMSTOP_DB_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${STREAMSTOP_DB_USER:-streamstop}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ======================== Redis 7 ========================
+  redis:
+    image: redis:7-alpine
+    container_name: streamstop-redis
+    restart: unless-stopped
+    ports:
+      - "${STREAMSTOP_REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ======================== FastAPI 后端 ========================
+  backend:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.backend
+    container_name: streamstop-backend
+    restart: unless-stopped
+    ports:
+      - "${STREAMSTOP_SERVER_PORT:-8000}:8000"
+    environment:
+      - STREAMSTOP_DATABASE__HOST=postgres
+      - STREAMSTOP_REDIS__HOST=redis
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./config:/app/config:ro
+      - model_cache:/app/models
+      - logs:/app/logs
+
+  # ======================== Celery Worker ========================
+  celery-worker:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.backend
+    container_name: streamstop-celery-worker
+    restart: unless-stopped
+    command: celery -A backend.tasks.celery_app worker --loglevel=info --concurrency=2
+    environment:
+      - STREAMSTOP_DATABASE__HOST=postgres
+      - STREAMSTOP_REDIS__HOST=redis
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./config:/app/config:ro
+      - model_cache:/app/models
+      - data_volume:/app/data
+
+  # ======================== Vue.js 前端开发服务器 ========================
+  frontend:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.frontend
+      target: dev
+    container_name: streamstop-frontend
+    restart: unless-stopped
+    ports:
+      - "5173:5173"
+    depends_on:
+      - backend
+    volumes:
+      - ./frontend/src:/app/src
+      - ./frontend/public:/app/public
+    environment:
+      - VITE_API_BASE_URL=http://backend:8000
+
+volumes:
+  postgres_data:
+  redis_data:
+  model_cache:
+  logs:
+  data_volume:
